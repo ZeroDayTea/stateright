@@ -244,8 +244,10 @@ where
                         ..
                     } => {
                         if !always(model, &state) {
-                            // Races other threads, but that's fine.
-                            discoveries.insert(property.name, (action_indices.clone(), None));
+                            // Races other threads, but keeps the first found, which BFS finds on a shortest path.
+                            discoveries
+                                .entry(property.name)
+                                .or_insert_with(|| (action_indices.clone(), None));
                         } else {
                             is_awaiting_discoveries = true;
                         }
@@ -256,8 +258,10 @@ where
                         ..
                     } => {
                         if sometimes(model, &state) {
-                            // Races other threads, but that's fine.
-                            discoveries.insert(property.name, (action_indices.clone(), None));
+                            // Races other threads, but keeps the first found, which BFS finds on a shortest path.
+                            discoveries
+                                .entry(property.name)
+                                .or_insert_with(|| (action_indices.clone(), None));
                         } else {
                             is_awaiting_discoveries = true;
                         }
