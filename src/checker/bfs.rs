@@ -1,6 +1,6 @@
 //! Private module for selective re-export.
 
-use crate::checker::{liveness, Checker, Expectation, Path};
+use crate::checker::{liveness, Checker, Discovery, Expectation, Path};
 use crate::job_market::JobBroker;
 use crate::{fingerprint, CheckerBuilder, CheckerVisitor, Fingerprint, Model, Property};
 use dashmap::mapref::entry::Entry;
@@ -31,8 +31,8 @@ pub(crate) struct BfsChecker<M: Model> {
     // In the original fingerprint-based Path construction, the value type of `discovery` was a
     // single fingerprint since the path could be reconstructed in reverse using the parent
     // relationships in `generated`. However, with action indices encoding, this is not possible,
-    // so we must store a Vec (like in dfs.rs).
-    discoveries: Arc<DashMap<&'static str, Vec<usize>>>,
+    // so we must store a Vec (like in dfs.rs), with the loop start of a path ending in a cycle.
+    discoveries: Arc<DashMap<&'static str, Discovery>>,
     liveness_done: Arc<AtomicBool>,
 }
 type Job<State> = (State, Fingerprint, NonZeroUsize, Vec<usize>);
@@ -190,7 +190,7 @@ where
             BuildHasherDefault<NoHashHasher<u64>>,
         >,
         pending: &mut VecDeque<Job<M::State>>,
-        discoveries: &DashMap<&'static str, Vec<usize>>,
+        discoveries: &DashMap<&'static str, Discovery>,
         visitor: &Option<Box<dyn CheckerVisitor<M> + Send + Sync>>,
         mut max_count: usize,
         target_max_depth: Option<NonZeroUsize>,
@@ -251,7 +251,7 @@ where
                     } => {
                         if !always(model, &state) {
                             // Races other threads, but that's fine.
-                            discoveries.insert(property.name, action_path.clone());
+                            discoveries.insert(property.name, (action_path.clone(), None));
                         } else {
                             is_awaiting_discoveries = true;
                         }
@@ -263,7 +263,7 @@ where
                     } => {
                         if sometimes(model, &state) {
                             // Races other threads, but that's fine.
-                            discoveries.insert(property.name, action_path.clone());
+                            discoveries.insert(property.name, (action_path.clone(), None));
                         } else {
                             is_awaiting_discoveries = true;
                         }
@@ -348,7 +348,11 @@ where
             .map(|mapref| {
                 (
                     <&'static str>::clone(mapref.key()),
-                    Path::from_action_indices(self.model(), VecDeque::from(mapref.value().clone())),
+                    Path::from_action_indices(
+                        self.model(),
+                        VecDeque::from(mapref.value().0.clone()),
+                    )
+                    .with_loop_start(mapref.value().1),
                 )
             })
             .collect()
