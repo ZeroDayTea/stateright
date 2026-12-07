@@ -1,12 +1,12 @@
 //! Private module for selective re-export.
 
-use crate::checker::{Checker, Expectation, Path};
+use crate::checker::{Checker, Discovery, Expectation, Path};
 use crate::{fingerprint, CheckerBuilder, CheckerVisitor, Model, Property};
 use dashmap::DashMap;
 use rand::rngs::StdRng;
 use rand::Rng;
 use rand::SeedableRng;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -86,7 +86,7 @@ pub(crate) struct SimulationChecker<M: Model> {
     // Mutable state.
     state_count: Arc<AtomicUsize>,
     max_depth: Arc<AtomicUsize>,
-    discoveries: Arc<DashMap<&'static str, Vec<usize>>>,
+    discoveries: Arc<DashMap<&'static str, Discovery>>,
 }
 
 impl<M> SimulationChecker<M>
@@ -218,7 +218,7 @@ where
         seed: u64,
         chooser: &C,
         state_count: &AtomicUsize,
-        discoveries: &DashMap<&'static str, Vec<usize>>,
+        discoveries: &DashMap<&'static str, Discovery>,
         visitor: &Option<Box<dyn CheckerVisitor<M> + Send + Sync>>,
         target_max_depth: Option<NonZeroUsize>,
         global_max_depth: &AtomicUsize,
@@ -242,8 +242,10 @@ where
         let mut current_max_depth = global_max_depth.load(Ordering::Relaxed);
         // The set of actions.
         let mut actions = Vec::new();
-        // The fingerprints we've seen in this run, for preventing cycles.
-        let mut generated = HashSet::new();
+        // The fingerprints we've seen in this run, for preventing cycles, with where each was seen.
+        let mut generated = HashMap::new();
+        // Where the run's cycle starts, if it ends in one.
+        let mut loop_start = None;
         let mut ebits = {
             let mut ebits = EventuallyBits::new();
             for (i, p) in model.properties().iter().enumerate() {
@@ -286,14 +288,15 @@ where
             }
 
             // check that we haven't already seen this state
-            let inserted = if let Some(representative) = symmetry {
-                generated.insert(fingerprint(&representative(&state)))
+            let seen = if let Some(representative) = symmetry {
+                generated.insert(fingerprint(&representative(&state)), action_path.len() - 1)
             } else {
-                generated.insert(fingerprint(&state))
+                generated.insert(fingerprint(&state), action_path.len() - 1)
             };
-            if !inserted {
-                // found a loop
+            if let Some(start) = seen {
+                // found a loop, which with symmetry may return to an equivalent state instead
                 log::trace!("Found a loop");
+                loop_start = symmetry.is_none().then_some(start);
                 break;
             }
 
@@ -323,7 +326,7 @@ where
                     } => {
                         if !always(model, &state) {
                             // Races other threads, but that's fine.
-                            discoveries.insert(property.name, action_path.clone());
+                            discoveries.insert(property.name, (action_path.clone(), None));
                         } else {
                             is_awaiting_discoveries = true;
                         }
@@ -335,7 +338,7 @@ where
                     } => {
                         if sometimes(model, &state) {
                             // Races other threads, but that's fine.
-                            discoveries.insert(property.name, action_path.clone());
+                            discoveries.insert(property.name, (action_path.clone(), None));
                         } else {
                             is_awaiting_discoveries = true;
                         }
@@ -400,7 +403,7 @@ where
         for (i, property) in properties.iter().enumerate() {
             if ebits.contains(i) {
                 // Races other threads, but that's fine.
-                discoveries.insert(property.name, action_path.clone());
+                discoveries.insert(property.name, (action_path.clone(), loop_start));
             }
         }
     }
@@ -439,7 +442,11 @@ where
             .map(|mapref| {
                 (
                     <&'static str>::clone(mapref.key()),
-                    Path::from_action_indices(self.model(), VecDeque::from(mapref.value().clone())),
+                    Path::from_action_indices(
+                        self.model(),
+                        VecDeque::from(mapref.value().0.clone()),
+                    )
+                    .with_loop_start(mapref.value().1),
                 )
             })
             .collect()
@@ -457,7 +464,21 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::test_util::dgraph::DGraph;
     use crate::test_util::linear_equation_solver::*;
+
+    #[test]
+    fn can_discover_a_loop_that_never_satisfies_an_eventually_property() {
+        let path = DGraph::with_property(Property::eventually("odd", |_, s| s % 2 == 1))
+            .with_path(vec![0, 2, 4, 2])
+            .checker()
+            .spawn_simulation(0, UniformChooser)
+            .join()
+            .discovery("odd")
+            .unwrap();
+        assert_eq!(path.loop_start(), Some(1));
+        assert_eq!(path.into_states(), vec![0, 2, 4, 2]);
+    }
 
     #[test]
     fn can_complete_by_eliminating_properties() {

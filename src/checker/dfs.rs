@@ -1,6 +1,6 @@
 //! Private module for selective re-export.
 
-use crate::checker::{liveness, Checker, Expectation, Path};
+use crate::checker::{liveness, Checker, Discovery, Expectation, Path};
 use crate::job_market::JobBroker;
 use crate::{fingerprint, CheckerBuilder, CheckerVisitor, Fingerprint, Model, Property};
 use dashmap::{DashMap, DashSet};
@@ -26,7 +26,7 @@ pub(crate) struct DfsChecker<M: Model> {
     state_count: Arc<AtomicUsize>,
     max_depth: Arc<AtomicUsize>,
     generated: Arc<DashSet<Fingerprint, BuildHasherDefault<NoHashHasher<u64>>>>,
-    discoveries: Arc<DashMap<&'static str, Vec<usize>>>,
+    discoveries: Arc<DashMap<&'static str, Discovery>>,
     liveness_done: Arc<AtomicBool>,
 }
 type Job<State> = (State, Vec<usize>, NonZeroUsize);
@@ -184,7 +184,7 @@ where
         state_count: &AtomicUsize,
         generated: &DashSet<Fingerprint, BuildHasherDefault<NoHashHasher<u64>>>,
         pending: &mut VecDeque<Job<M::State>>,
-        discoveries: &DashMap<&'static str, Vec<usize>>,
+        discoveries: &DashMap<&'static str, Discovery>,
         visitor: &Option<Box<dyn CheckerVisitor<M> + Send + Sync>>,
         mut max_count: usize,
         target_max_depth: Option<NonZeroUsize>,
@@ -245,7 +245,7 @@ where
                     } => {
                         if !always(model, &state) {
                             // Races other threads, but that's fine.
-                            discoveries.insert(property.name, action_indices.clone());
+                            discoveries.insert(property.name, (action_indices.clone(), None));
                         } else {
                             is_awaiting_discoveries = true;
                         }
@@ -257,7 +257,7 @@ where
                     } => {
                         if sometimes(model, &state) {
                             // Races other threads, but that's fine.
-                            discoveries.insert(property.name, action_indices.clone());
+                            discoveries.insert(property.name, (action_indices.clone(), None));
                         } else {
                             is_awaiting_discoveries = true;
                         }
@@ -354,7 +354,11 @@ where
             .map(|mapref| {
                 (
                     <&'static str>::clone(mapref.key()),
-                    Path::from_action_indices(self.model(), VecDeque::from(mapref.value().clone())),
+                    Path::from_action_indices(
+                        self.model(),
+                        VecDeque::from(mapref.value().0.clone()),
+                    )
+                    .with_loop_start(mapref.value().1),
                 )
             })
             .collect()
