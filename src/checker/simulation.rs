@@ -1,17 +1,17 @@
 //! Private module for selective re-export.
 
 use crate::checker::{Checker, Expectation, Path};
-use crate::{fingerprint, CheckerBuilder, CheckerVisitor, Model, Property};
+use crate::{CheckerBuilder, CheckerVisitor, Model, Property, fingerprint};
 use dashmap::DashMap;
-use rand::rngs::StdRng;
-use rand::Rng;
+use rand::RngExt;
 use rand::SeedableRng;
+use rand::rngs::StdRng;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::thread::{sleep, JoinHandle};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{JoinHandle, sleep};
 use std::time::{Duration, SystemTime};
 
 use super::EventuallyBits;
@@ -125,16 +125,18 @@ where
             let closing_time = SystemTime::now() + close_after;
             std::thread::Builder::new()
                 .name("timeout".to_owned())
-                .spawn(move || loop {
-                    let now = SystemTime::now();
-                    if closing_time < now {
-                        log::debug!("Reached timeout, triggering shutdown");
-                        sd.store(true, Ordering::Relaxed);
+                .spawn(move || {
+                    loop {
+                        let now = SystemTime::now();
+                        if closing_time < now {
+                            log::debug!("Reached timeout, triggering shutdown");
+                            sd.store(true, Ordering::Relaxed);
+                        }
+                        if sd.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        sleep(Duration::from_secs(1));
                     }
-                    if sd.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    sleep(Duration::from_secs(1));
                 })
                 .unwrap();
         }
@@ -322,8 +324,10 @@ where
                         ..
                     } => {
                         if !always(model, &state) {
-                            // Races other threads, but that's fine.
-                            discoveries.insert(property.name, action_path.clone());
+                            // Races other threads, but keeps the first found, which BFS finds on a shortest path.
+                            discoveries
+                                .entry(property.name)
+                                .or_insert_with(|| action_path.clone());
                         } else {
                             is_awaiting_discoveries = true;
                         }
@@ -334,8 +338,10 @@ where
                         ..
                     } => {
                         if sometimes(model, &state) {
-                            // Races other threads, but that's fine.
-                            discoveries.insert(property.name, action_path.clone());
+                            // Races other threads, but keeps the first found, which BFS finds on a shortest path.
+                            discoveries
+                                .entry(property.name)
+                                .or_insert_with(|| action_path.clone());
                         } else {
                             is_awaiting_discoveries = true;
                         }
@@ -438,7 +444,7 @@ where
             .iter()
             .map(|mapref| {
                 (
-                    <&'static str>::clone(mapref.key()),
+                    *mapref.key(),
                     Path::from_action_indices(self.model(), VecDeque::from(mapref.value().clone())),
                 )
             })
